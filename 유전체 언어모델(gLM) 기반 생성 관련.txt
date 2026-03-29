@@ -1,0 +1,115 @@
+# =============================================================================
+# [유전체 언어모델(gLM) Embedding 생성 증빙 코드]
+#
+# Nucleotide Transformer (InstaDeepAI)의 사전학습 백본 + Projection Head를 이용해
+# DNA/Genome sequence → numerical embedding 으로 변환하는 핵심 알고리즘.
+#
+# ※ 설명 각주
+#   - gLM은 유전체 서열을 자연어처럼 처리하는 Transformer 기반 모델
+#   - hidden states를 layer-wise weighted sum으로 집계
+#   - projection head를 통해 고정 길이 embedding 생성
+#
+# ※ 아래 코드는 모델 훈련 / 추론의 핵심 부분만 제공하며,
+#   외부 데이터 기반 domain-specialized embedding 생성 증빙 자료로 활용 가능
+# =============================================================================
+
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+from transformers import AutoTokenizer, AutoModelForMaskedLM
+
+
+# -------------------------------
+# 1) gLM Backbone 모델 로드
+# -------------------------------
+MODEL_ID = "InstaDeepAI/nucleotide-transformer-v2-500m-multi-species"
+
+tokenizer = AutoTokenizer.from_pretrained(MODEL_ID, trust_remote_code=True)
+backbone  = AutoModelForMaskedLM.from_pretrained(MODEL_ID, trust_remote_code=True)
+backbone.eval()
+
+"""
+[각주]
+- Nucleotide Transformer는 다양한 생물종의 유전체 서열로 사전학습된 거대 언어모델(gLM)이다.
+- 자연어 BERT와 동일하게 attention 구조를 사용하며, DNA 염기서열(A/C/G/T)을 토큰으로 처리한다.
+- hidden_states=True 옵션을 사용하면 transformer 각 층의 표현을 얻을 수 있다.
+"""
+
+
+# -------------------------------
+# 2) Projection Head 정의
+# -------------------------------
+
+class SequenceEmbeddingHead(nn.Module):
+    """
+    [각주]
+    - gLM이 출력한 hidden states(마지막 N개 layer)를 weighted average로 통합
+    - Attention mask 기반 mean pooling
+    - 비선형 투영(projection)을 통해 고정차원 embedding 생성
+    - 이 embedding은 downstream task(DNA 분류, 검색, RUL 회귀 등)에 입력으로 사용
+    """
+    def __init__(self, hidden, last_n=24, out_dim=2048):
+        super().__init__()
+        self.last_n = last_n
+        self.layer_weights = nn.Parameter(torch.ones(last_n) / last_n)
+
+        self.proj = nn.Sequential(
+            nn.Linear(hidden, hidden * 2, bias=False),
+            nn.SiLU(),
+            nn.LayerNorm(hidden * 2),
+            nn.Linear(hidden * 2, out_dim, bias=False),
+            nn.LayerNorm(out_dim)
+        )
+
+    def forward(self, hidden_states, mask):
+        # 마지막 N개 transformer layer의 출력만 집계
+        stack = torch.stack(hidden_states[-self.last_n:], dim=0)
+
+        # layer-wise softmax weight
+        w = F.softmax(self.layer_weights, dim=0).view(-1, 1, 1, 1)
+
+        # weighted sum
+        feat = (stack * w).sum(0)
+
+        # attention mask 기반 pooling
+        mask = mask.unsqueeze(-1).float()
+        pooled = (feat * mask).sum(1) / torch.clamp(mask.sum(1), min=1e-9)
+
+        return self.proj(pooled)
+
+
+# -------------------------------
+# 3) 입력 서열 → gLM embedding
+# -------------------------------
+
+def embed_sequences(seqs, batch_size=64, device="cuda"):
+    """
+    [각주]
+    - 입력: DNA 문자열 목록 ["ACGT..."]
+    - 출력: gLM → projection head → embedding 행렬 (N × EMB_DIM)
+    """
+    head = SequenceEmbeddingHead(
+        hidden=backbone.config.hidden_size,
+        last_n=24,
+        out_dim=2048
+    ).to(device)
+
+    all_emb = []
+
+    for i in range(0, len(seqs), batch_size):
+
+        batch = seqs[i:i+batch_size]
+        enc = tokenizer(batch, padding=True, truncation=True,
+                        max_length=512, return_tensors="pt").to(device)
+
+        with torch.no_grad():
+            out = backbone(**enc, output_hidden_states=True)
+            emb = head(out.hidden_states, enc["attention_mask"])
+            all_emb.append(emb.cpu().numpy())
+
+    return np.concatenate(all_emb, axis=0)
+
+
+# 예시 실행
+# sequences = ["ACGTACGTACGT", "TTGCAAGGCCAA", ...]
+# emb = embed_sequences(sequences)

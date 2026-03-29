@@ -1,0 +1,89 @@
+# =============================================================================
+# [외부 데이터 수집 증빙 코드]
+# NCBI E-Utilities API를 이용해 병원성 바이러스/박테리아의
+# 공개 유전체 서열(FASTA)을 다운로드하는 코드.
+#
+# ※ 외부 데이터 출처 명확성 확보를 위한 증빙 자료로 사용 가능
+#    - 모든 데이터는 공개 공개 데이터베이스(NCBI Nucleotide)에서 자동 수집됨
+#    - 특정 키워드(Organism name)를 사용해 검색 후 FASTA 파일로 저장
+# =============================================================================
+
+import os
+import time
+import requests
+from xml.etree import ElementTree as ET
+
+SAVE_DIR = "external_fasta"
+os.makedirs(SAVE_DIR, exist_ok=True)
+
+# 다운로드할 병원체 목록 (NCBI 공식 Organism 이름)
+ORGANISM_LIST = [
+    "Severe acute respiratory syndrome coronavirus 2",
+    "Influenza A virus",
+    "Influenza B virus",
+    "Human papillomavirus type 16",
+    "Human papillomavirus type 18",
+    "Enterovirus A71",
+    "Coxsackievirus B3",
+    "Norovirus GII",
+    "Human adenovirus C",
+    "Respiratory syncytial virus",
+    "Escherichia coli O157:H7",
+    "Escherichia coli K-12"
+]
+
+def esearch_ids(term, retmax=200):
+    """
+    [각주]
+    - NCBI ESearch API를 이용해 특정 Organism 키워드에 해당하는
+      유전체 accession 번호 리스트를 반환하는 함수.
+    """
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi"
+    params = {"db": "nucleotide", "term": term, "retmode": "xml", "retmax": retmax}
+    res = requests.get(url, params=params)
+    root = ET.fromstring(res.text)
+    return [node.text for node in root.findall(".//Id")]
+
+def efetch_fasta(acc):
+    """
+    [각주]
+    - 주어진 accession 번호(acc)에 대해 NCBI에서 FASTA 포맷 서열을 다운로드.
+    - 모든 데이터는 공개(public) 유전체 데이터임.
+    """
+    url = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi"
+    params = {"db": "nucleotide", "id": acc, "rettype": "fasta", "retmode": "text"}
+    res = requests.get(url, params=params, timeout=20)
+    res.raise_for_status()
+    return res.text
+
+def download_fasta_all():
+    """
+    [각주]
+    - 전체 Organism 리스트를 순회하며 FASTA 데이터를 external_fasta/ 폴더에 저장.
+    - 외부 데이터 출처가 NCBI임을 명확히 증빙.
+    """
+    for org in ORGANISM_LIST:
+        print(f"Collecting: {org}")
+        term = f"{org}[Organism]"
+        accs = esearch_ids(term)
+
+        for acc in accs:
+            try:
+                fasta = efetch_fasta(acc)
+                with open(os.path.join(SAVE_DIR, f"{acc}.fasta"), "w") as f:
+                    f.write(fasta)
+            except Exception as e:
+                print("Error:", e)
+
+            time.sleep(0.4)  # NCBI rate-limit 보호
+
+download_fasta_all()
+
+
+
+
+
+
+
+
+
